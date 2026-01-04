@@ -1,119 +1,163 @@
 import os
 import torch
 import logging
+import traceback
+
+print("--- LOADING WORKER.PY (LOCAL MODEL VERSION) ---")
+
+# --- DISABLE TELEMETRY ---
+os.environ["ANONYMIZED_TELEMETRY"] = "False"
+
+from langchain.chains import ConversationalRetrievalChain
+from langchain.text_splitter import RecursiveCharacterTextSplitter
+from langchain_community.document_loaders import PyPDFLoader
+from langchain_community.vectorstores import Chroma
+from langchain_huggingface import HuggingFaceEmbeddings, HuggingFacePipeline
+from langchain.prompts import PromptTemplate
+from transformers import AutoModelForSeq2SeqLM, AutoTokenizer, pipeline
 
 # Configure logging
-logging.basicConfig(level=logging.DEBUG)
+logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
-from langchain_core.prompts import PromptTemplate  # Updated import per deprecation notice
-from langchain.chains import RetrievalQA
-from langchain_community.embeddings import HuggingFaceInstructEmbeddings  # New import path
-from langchain_community.document_loaders import PyPDFLoader  # New import path
-from langchain.text_splitter import RecursiveCharacterTextSplitter
-from langchain_community.vectorstores import Chroma  # New import path
-from langchain_ibm import WatsonxLLM
-
-# Check for GPU availability and set the appropriate device for computation.
+# Check for GPU
 DEVICE = "cuda:0" if torch.cuda.is_available() else "cpu"
 
 # Global variables
-conversation_retrieval_chain = None
+conversation_chain = None
 chat_history = []
 llm_hub = None
 embeddings = None
 
-# Function to initialize the language model and its embeddings
+
 def init_llm():
     global llm_hub, embeddings
 
-    logger.info("Initializing WatsonxLLM and embeddings...")
+    # Model: Google Flan T5 Large
+    model_name = "google/flan-t5-large"
 
-    # Llama Model Configuration
-    MODEL_ID = "meta-llama/llama-3-3-70b-instruct"
-    WATSONX_URL = "https://us-south.ml.cloud.ibm.com"
-    PROJECT_ID = "skills-network"
+    logger.info(f"Loading local model: {model_name}")
+    logger.info(f"Using device: {DEVICE}")
 
-    # Use the same parameters as before:
-    #   MAX_NEW_TOKENS: 256, TEMPERATURE: 0.1
-    model_parameters = {
-        # "decoding_method": "greedy",
-        "max_new_tokens": 256,
-        "temperature": 0.1,
-    }
-
-    # Initialize Llama LLM using the updated WatsonxLLM API
-    llm_hub = WatsonxLLM(
-        model_id=MODEL_ID,
-        url=WATSONX_URL,
-        project_id=PROJECT_ID,
-        params=model_parameters
-    )
-    logger.debug("WatsonxLLM initialized: %s", llm_hub)
-
-    #Initialize embeddings using a pre-trained model to represent the text data.
-    embeddings =  # create object of Hugging Face Instruct Embeddings with (model_name,  model_kwargs={"device": DEVICE} )
-    
-    logger.debug("Embeddings initialized with model device: %s", DEVICE)
-
-# Function to process a PDF document
-def process_document(document_path):
-    global conversation_retrieval_chain
-
-    logger.info("Loading document from path: %s", document_path)
-    # Load the document
-    loader =  # ---> use PyPDFLoader and document_path from the function input parameter <---
-    documents = loader.load()
-    logger.debug("Loaded %d document(s)", len(documents))
-
-    # Split the document into chunks, set chunk_size=1024, and chunk_overlap=64. assign it to variable text_splitter
-    text_splitter = # ---> use Recursive Character TextSplitter and specify the input parameters <---
-    texts = text_splitter.split_documents(documents)
-    logger.debug("Document split into %d text chunks", len(texts))
-
-    # Create an embeddings database using Chroma from the split text chunks.
-    logger.info("Initializing Chroma vector store from documents...")
-    db = Chroma.from_documents(texts, embedding=embeddings)
-    logger.debug("Chroma vector store initialized.")
-
-    # Optional: Log available collections if accessible (this may be internal API)
     try:
-        collections = db._client.list_collections()  # _client is internal; adjust if needed
-        logger.debug("Available collections in Chroma: %s", collections)
-    except Exception as e:
-        logger.warning("Could not retrieve collections from Chroma: %s", e)
+        # Load tokenizer and model locally
+        tokenizer = AutoTokenizer.from_pretrained(model_name)
+        model = AutoModelForSeq2SeqLM.from_pretrained(model_name)
 
-    # Build the QA chain, which utilizes the LLM and retriever for answering questions. 
-    conversation_retrieval_chain = RetrievalQA.from_chain_type(
-        llm=llm_hub,
-        chain_type="stuff",
-        retriever=db.as_retriever(search_type="mmr", search_kwargs={'k': 6, 'lambda_mult': 0.25}),
-        return_source_documents=False,
-        input_key="question"
-        # chain_type_kwargs={"prompt": prompt}  # if you are using a prompt template, uncomment this part
-    )
-    logger.info("RetrievalQA chain created successfully.")
-    
-# Function to process a user prompt
+        # Move model to GPU if available
+        if DEVICE == "cuda:0":
+            model = model.to(DEVICE)
+            logger.info("Model moved to GPU")
+
+        # Create a text2text-generation pipeline
+        pipe = pipeline(
+            "text2text-generation",
+            model=model,
+            tokenizer=tokenizer,
+            max_new_tokens=512,
+            temperature=0.1,
+            device=0 if DEVICE == "cuda:0" else -1
+        )
+
+        # Wrap the pipeline for LangChain
+        llm_hub = HuggingFacePipeline(pipeline=pipe)
+        logger.info("Local LLM pipeline initialized successfully")
+
+    except Exception as e:
+        logger.error(f"Failed to load local model: {e}")
+        raise e
+
+    # Initialize Embeddings
+    logger.info(f"Initializing embeddings on {DEVICE}...")
+    try:
+        embeddings = HuggingFaceEmbeddings(
+            model_name="sentence-transformers/all-MiniLM-L6-v2",
+            model_kwargs={"device": DEVICE}
+        )
+    except Exception as e:
+        logger.error(f"Failed to initialize embeddings: {e}")
+        raise e
+
+    logger.info("Initialization Complete.")
+
+def reset_conversation():
+    global chat_history, conversation_chain
+    chat_history = []
+    conversation_chain = None
+    return True
+
+def process_document(document_path):
+    global conversation_chain
+
+    logger.info(f"Processing document: {document_path}")
+
+    try:
+        loader = PyPDFLoader(document_path)
+        documents = loader.load()
+
+        text_splitter = RecursiveCharacterTextSplitter(chunk_size=512, chunk_overlap=64)
+        texts = text_splitter.split_documents(documents)
+
+        db = Chroma.from_documents(texts, embedding=embeddings)
+
+        # Simple Prompt for T5
+        template = """Answer the question based on the context below. If you don't know, search the internet for the answer".
+
+Context:
+{context}
+
+Question:
+{question}
+
+Chat History:
+{chat_history}
+
+Answer:
+"""
+        QA_CHAIN_PROMPT = PromptTemplate(
+            input_variables=["context", "question", "chat_history"],
+            template=template
+        )
+
+        conversation_chain = ConversationalRetrievalChain.from_llm(
+            llm=llm_hub,
+            retriever=db.as_retriever(search_kwargs={'k': 2}),
+            return_source_documents=False,
+            combine_docs_chain_kwargs={"prompt": QA_CHAIN_PROMPT}
+        )
+        logger.info("Chain created successfully.")
+
+    except Exception as e:
+        logger.error(f"Error processing document: {e}")
+        traceback.print_exc()
+
+
 def process_prompt(prompt):
-    global conversation_retrieval_chain
+    global conversation_chain
     global chat_history
 
-    logger.info("Processing prompt: %s", prompt)
-    # Query the model using the new .invoke() method
-    output = conversation_retrieval_chain.invoke({"question": prompt, "chat_history": chat_history})
-    answer = output["result"]
-    logger.debug("Model response: %s", answer)
+    if conversation_chain is None:
+        return "Please upload a document first."
 
-    # Update the chat history
-    # TODO: Append the prompt and the bot's response to the chat history using chat_history.append and pass `prompt` `answer` as arguments
-    # --> write your code here <--	
-    
-    logger.debug("Chat history updated. Total exchanges: %d", len(chat_history))
+    try:
+        output = conversation_chain.invoke({
+            "question": prompt,
+            "chat_history": chat_history
+        })
 
-    # Return the model's response
-    return answer
+        answer = output.get("answer", "")
 
-# Initialize the language model
+        if "Answer:" in answer:
+            answer = answer.split("Answer:")[-1].strip()
+
+        chat_history.append((prompt, answer))
+        return answer
+
+    except Exception as e:
+        logger.error(f"Error processing prompt: {e}")
+        traceback.print_exc()
+        return "I'm sorry, I encountered an error. Please try re-uploading the document."
+
+
+# Auto-initialize on import
 init_llm()
-logger.info("LLM and embeddings initialization complete.")

@@ -40,6 +40,16 @@ const processUserMessage = async (userMessage) => {
   return response;
 };
 
+const resetConversation = async () => {
+  let response = await fetch(baseUrl + "/reset", {
+    method: "POST",
+    headers: { Accept: "application/json", "Content-Type": "application/json" },
+  });
+  response = await response.json();
+  console.log("Reset response:", response);
+  return response;
+};
+
 const cleanTextInput = (value) => {
   return value
     .trim() // remove starting and ending spaces
@@ -174,23 +184,34 @@ $(document).ready(function () {
 
   });
 
-  //reset chat
   // When the user clicks the "Reset" button
-    $("#reset-button").click(async function () {
-      // Clear the message list
-      $("#message-list").empty();
+  $("#reset-button").click(async function () {
+    // Disable the reset button while processing
+    document.getElementById('reset-button').disabled = true;
 
-      // Reset the responses array
-      responses.length = 0;
+    try {
+      // Call backend to reset conversation chain and chat history
+      await resetConversation();
+      console.log("Backend reset successful");
+    } catch (error) {
+      console.error("Failed to reset backend:", error);
+    }
 
-      // Reset isFirstMessage flag
-      isFirstMessage = true;
+    // Clear the message list
+    $("#message-list").empty();
 
-      document.querySelector('#upload-button').disabled = false;
+    // Reset the responses array
+    responses.length = 0;
 
-      // Start over
-      populateBotResponse();
-    });
+    // Reset isFirstMessage flag
+    isFirstMessage = true;
+
+    // Re-enable buttons
+    document.getElementById('reset-button').disabled = false;
+
+    // Start over with fresh greeting
+    populateBotResponse();
+  });
 
 
   // handle the event of switching light-dark mode
